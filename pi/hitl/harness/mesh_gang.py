@@ -285,6 +285,9 @@ def acquire_gang(
 
     Returns the active reservations in `units` order; each is released when `stack`
     unwinds (register DUT console callbacks after this call, so they close first)."""
+    # One simulator runs all the chips: no rig to pick.
+    if os.environ.get("HITL_BACKEND") == "pyrite":
+        return _acquire_shaped(stack, "", units, owner, sku, log)
     n = len(units)
     gather = GATHER_S if gather_s is None else gather_s
     deadline = _deadline()

@@ -14,6 +14,7 @@ from it: sim/shims/python/vtime.py;
 needs a sim with `gateway: ntp:`, 0.11.10 or later),
 HITL_PYRITE_RFC2217=1 (`hitl-monitor --reset` resets the chip in place over RFC 2217; needs a sim
 with `bridge: rfc2217:`, 0.11.10 or later).
+A shaped reservation (mesh_gang) is 2-3 chips in one sim, on one channel and AP: see _boot_gang.
 Rig-side `python3 <script>` commands run locally against the bleak shim (sim/shims/python/bleak)
 over the sim's host-driven BLE central.
 """
@@ -55,6 +56,7 @@ _PATIENCE = 8.0
 # c6-<last three bytes of its USB serial>, which on a C6 is this MAC.
 _MAC = "24:0a:c4:ef:ea:5e"
 _UNIT = "c6-" + _MAC.replace(":", "")[-6:]
+_GANG_FLASH_S = 300.0  # how long a gang's first flashed chip waits for the others' images
 
 
 def _load_vtime():
@@ -75,6 +77,7 @@ def _rfc2217() -> bool:
 _USJ_HEX = re.compile(
     r"^\[([\d.]+)s\] \(usj\) ((?:[0-9A-Fa-f]{2} ?)+)$"
 )  # hex, not --ascii: that turns every non-ASCII byte into "."
+_GANG_LINE = re.compile(r"^\[n(\d)\] (.*)")  # several machines: each line starts with its name
 _FRAME = re.compile(r"^\[(strip1?)\] WS2812 frame (\d+): (\d+) px grb=(.*?) bad=(\d+)")
 
 
@@ -220,6 +223,8 @@ class PyriteReservation(Reservation):
         self._image: str | None = None
         self._regions: list[tuple[int, bytes]] = []
         self._clock = None  # vtime.Clock under HITL_PYRITE_VTIME=1
+        self._gang: list[PyriteReservation] = [self]  # every chip in this sim, the leader first
+        self._mac = _MAC
 
     # --- lifecycle -----------------------------------------------------
     def acquire(self) -> None:
@@ -246,18 +251,44 @@ class PyriteReservation(Reservation):
                 "pyrite: virtual time: the test code's time/monotonic/sleep follow the sim's clock",
                 flush=True,
             )
-        for f in (
-            "bleak",
-            "sitecustomize.py",
-            "vtime.py",
-        ):  # a raw _ssh_base() command sets PYTHONPATH to tmp alone
-            os.symlink(os.path.abspath(os.path.join(_SHIMS, f)), os.path.join(self._dir, f))
+        self._link_shims()
         self.user = "pyrite"
+        if self.shape:
+            self._make_gang(ports)
         atexit.register(self._stop)
         print(f"reserved: pyrite sim in {self._dir}", flush=True)
         if os.environ.get("HITL_PYRITE_IMAGE"):
             self._image = os.environ["HITL_PYRITE_IMAGE"]
             self._start()
+
+    def _link_shims(self) -> None:
+        for f in (
+            "bleak",
+            "serial",
+            "sitecustomize.py",
+            "vtime.py",
+        ):  # a raw _ssh_base() command sets PYTHONPATH to tmp alone
+            os.symlink(os.path.abspath(os.path.join(_SHIMS, f)), os.path.join(self._dir, f))
+
+    def _make_gang(self, ports: list[int]) -> None:
+        """One handle per chip, each with its own scratch dir, console and port 443."""
+        n = len(self.shape)
+        if n > 3:
+            raise NotImplementedError(f"the pyrite backend runs up to 3 chips in one sim, not {n}")
+        self._gang[1:] = [PyriteReservation(owner=self.owner, sku=self.sku) for _ in range(n - 1)]
+        self.members = list(self._gang)
+        for i, m in enumerate(self._gang):
+            m._mac = f"{_MAC[:-2]}{int(_MAC[-2:], 16) + 16 * i:02x}"
+            m._unit = "c6-" + m._mac.replace(":", "")[-6:]
+            m._ports, m._usj_port = {443: ports[i]}, ports[3 + i]
+            m._ble_port = m._mdns_port = m._osc_port = 0
+            if i:
+                m._gang, m._clock = self._gang, self._clock
+                m.id, m.host, m.user, m.server = self.id, self.host, self.user, self.server
+                m._dir = tempfile.mkdtemp(prefix="hitl-pyrite-")
+                m._link_shims()
+                if m._clock:  # the scripts shipped to this chip read the one clock
+                    os.symlink(os.path.join(self._dir, "vtime"), os.path.join(m._dir, "vtime"))
 
     def _serve_status(self) -> str:
         """The rig daemon's HTTP face the LED test reads directly: /status (a logic analyzer is present) and the
@@ -323,6 +354,8 @@ class PyriteReservation(Reservation):
     def release(self, outcome: str | None = None) -> None:
         failing = hitl_client._exc_is_failure(sys.exc_info()[1])
         self._stop()
+        for m in self.members[1:]:
+            m.release(outcome)
         if getattr(self, "_http", None):
             self._http.shutdown()
         text = "".join(
@@ -332,7 +365,11 @@ class PyriteReservation(Reservation):
             "HITL_PYRITE_LOGDIR"
         ):  # the whole last boot's serial + peer log, for evidence
             with open(
-                os.path.join(os.environ["HITL_PYRITE_LOGDIR"], f"{os.getpid()}.serial.log"), "w"
+                os.path.join(
+                    os.environ["HITL_PYRITE_LOGDIR"],
+                    f"{os.getpid()}{'-' + self._unit if len(self._gang) > 1 else ''}.serial.log",
+                ),
+                "w",
             ) as f:
                 f.write(
                     text
@@ -341,7 +378,7 @@ class PyriteReservation(Reservation):
                 )
         if text:
             self.serial_logs["usj"] = text
-            hitl_client._SERIAL_LOGS.append([f"{_UNIT} usj (sim)", text, False])
+            hitl_client._SERIAL_LOGS.append([f"{self._unit} usj (sim)", text, False])
         if failing:
             hitl_client._dump_serial_logs()
         self.id = None
@@ -403,24 +440,92 @@ class PyriteReservation(Reservation):
             mac=_MAC,
             timeout=int(_MAX_WALL_S * 2),
         )
-        sim = os.environ.get("PYRITE_SIM", "sim")
         with self._lock:
             self._history += (
                 self._serial
             )  # the rig's serial capture runs across resets: the gates grade every boot
             self._serial, self._peer = [], []
             self._vt, self._boot_vt, self._ubuf = 0.0, 0.0, b""
+        self._run_sim(scenario, epoch, "--dump-mem", f"{state}@0x30000000+{_FLASH_SIZE:#x}")
+
+    def _boot_gang(self, image: str) -> None:
+        """This chip's flash is done. The last one of the gang boots the sim, the others wait for
+        it: the tests flash all their chips at once, and a later sim restart would reset them all.
+        """
+        lead = self._gang[0]
+        with lead._lock:
+            if self._image:
+                raise NotImplementedError("pyrite backend: a chip of a gang is flashed once")
+            self._image = image
+            if all(m._image for m in self._gang):
+                lead._start_gang()
+                lead._lock.notify_all()
+            elif not lead._lock.wait_for(lambda: self._proc, _GANG_FLASH_S):
+                raise ReserveError("the gang's other chips were never flashed")
+
+    def _start_gang(self) -> None:
+        """No BLE and no LED decoders: with only Wi-Fi between the chips, the sim runs 67 us of each
+        at a time; a BLE medium makes that 10."""
+        epoch = time.time()
+        clock = ""
+        if self._clock:
+            epoch = self._clock.sim_started()
+            path = self._render("clock.py", vtime=os.path.join(self._dir, "vtime"))
+            clock = f'clock: Scripted.ScriptedGpioPeer @ none\n    file: "{path}"\n'
+        machines, uarts = {}, []
+        for i, m in enumerate(self._gang):
+            board = os.path.join(m._dir, "gang.board")
+            with open(board, "w") as f:
+                f.write(("" if i else clock) + "flashdev:\n    jedecId: 0x464016\n")
+            machines[f"n{i}"] = {
+                "mcu": "ESP32-C6",
+                "mac": m._mac,
+                "flash": m._image,
+                "overlay": board,
+            }
+            # rfc2217: one chip can only be reset in place
+            uarts.append(
+                {"type": "uart", "connect": [f"n{i}.usj"], "bridge": f"rfc2217:{m._usj_port}"}
+            )
+        gateway: dict = {
+            "forward": [
+                {"machine": f"n{i}", "host": m._ports[443], "device": 443}
+                for i, m in enumerate(self._gang)
+            ]
+        }
+        if self._clock:
+            gateway["ntp"] = epoch
+        wifi = {
+            "type": "wifi",
+            "channel": 1,
+            "connect": [f"{n}.wifi" for n in machines],
+            "ap": {"ssid": SSID, "password": PSK},
+            "gateway": gateway,
+        }
+        scenario = os.path.join(self._dir, "scenario.yaml")
+        with open(scenario, "w") as f:  # JSON is YAML
+            json.dump(
+                {
+                    "machines": machines,
+                    "media": [wifi, *uarts],
+                    "timeout": int(_MAX_WALL_S * 2),
+                },
+                f,
+                indent=1,
+            )
+        self._run_sim(scenario, epoch)
+
+    def _run_sim(self, scenario: str, epoch: float, *args: str) -> None:
+        sim = os.environ.get("PYRITE_SIM", "sim")
         self._t0 = time.monotonic()
-        self._epoch = epoch
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [
                 sim,
                 "run",
                 "--scenario",
                 scenario,
                 *(["--real-time"] if os.environ.get("PYRITE_SIM_REALTIME", "1") != "0" else []),
-                "--dump-mem",
-                f"{state}@0x30000000+{_FLASH_SIZE:#x}",
+                *args,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -428,13 +533,17 @@ class PyriteReservation(Reservation):
             errors="replace",
             start_new_session=True,
         )
-        for stream, sink in ((self._proc.stdout, self._serial), (self._proc.stderr, self._peer)):
-            threading.Thread(
-                target=self._pump, args=(self._proc, stream, sink), daemon=True
-            ).start()
+        for m in self._gang:
+            m._proc, m._epoch = proc, epoch
+        for stream, sink in ((proc.stdout, self._serial), (proc.stderr, self._peer)):
+            threading.Thread(target=self._pump, args=(proc, stream, sink), daemon=True).start()
         self._wall = threading.Timer(_MAX_WALL_S, self._stop)  # bound every sim run
         self._wall.daemon = True
         self._wall.start()
+
+    def _in_place(self) -> bool:
+        """Whether the console is an RFC 2217 bridge, which can reset the one chip behind it."""
+        return _rfc2217() or len(self._gang) > 1
 
     def _sim_sleep(self, secs: float) -> None:
         """`secs` of the sim's time (of the host's without HITL_PYRITE_VTIME)."""
@@ -475,23 +584,9 @@ class PyriteReservation(Reservation):
         for line in stream:
             line = line.rstrip("\n")
             if sink is self._serial:
-                m = _USJ_HEX.match(line)
-                if not m:
-                    continue  # uart0 hex dump etc.
-                self._vt = float(m.group(1))
-                self._ubuf += bytes.fromhex(m.group(2).replace(" ", ""))
-                *done, self._ubuf = self._ubuf.split(b"\n")
-                for raw in done:
-                    with self._lock:
-                        sink.append(raw.decode("utf-8", "replace").rstrip("\r"))
-                        self._stamps.append(
-                            time.time()
-                            if os.environ.get("HITL_PYRITE_WALL_STAMPS") and not self._clock
-                            else self._epoch + self._vt
-                            # default: the DUT's clock (stdout arrives in bursts); wall: when the line
-                            # arrived, to match tests that mark phases with time.time()
-                        )
-                        self._lock.notify_all()
+                m = _GANG_LINE.match(line) if len(self._gang) > 1 else None
+                chip = self._gang[int(m.group(1))] if m else self
+                chip._serial_line(m.group(2) if m else line)
                 continue
             with self._lock:
                 sink.append(line)
@@ -502,8 +597,30 @@ class PyriteReservation(Reservation):
             proc.wait()
             self._clock.sim_stopped()
 
+    def _serial_line(self, line: str) -> None:
+        """One line of the sim's stdout about this chip."""
+        m = _USJ_HEX.match(line)
+        if not m:
+            return  # uart0 hex dump etc.
+        self._vt = float(m.group(1))
+        self._ubuf += bytes.fromhex(m.group(2).replace(" ", ""))
+        *done, self._ubuf = self._ubuf.split(b"\n")
+        for raw in done:
+            with self._lock:
+                self._serial.append(raw.decode("utf-8", "replace").rstrip("\r"))
+                self._stamps.append(
+                    time.time()
+                    if os.environ.get("HITL_PYRITE_WALL_STAMPS") and not self._clock
+                    else self._epoch + self._vt
+                    # default: the DUT's clock (stdout arrives in bursts); wall: when the line
+                    # arrived, to match tests that mark phases with time.time()
+                )
+                self._lock.notify_all()
+
     def _stop(self) -> None:
-        p, self._proc = self._proc, None
+        p = self._proc
+        for m in self._gang:
+            m._proc = None
         if p and p.poll() is None:
             try:
                 os.killpg(p.pid, 15)
@@ -642,10 +759,13 @@ class PyriteReservation(Reservation):
 
     @contextmanager
     def forward(self, remote_host: str, remote_port: int, local_port: int | None = None):
+        if remote_host == "127.0.0.1":  # a server a rig-side script runs, and the rig is this host
+            yield remote_port
+            return
         # The sim gateway's ports are fixed: a requested local port is the same one anyway.
         if remote_port not in self._ports:
             raise NotImplementedError(
-                f"pyrite gateway forwards device ports 443/80/81 only, not {remote_port}"
+                f"pyrite gateway forwards device ports {'/'.join(map(str, self._ports))} only, not {remote_port}"
             )
         port = self._ports[remote_port]
         print(
@@ -659,9 +779,19 @@ class PyriteReservation(Reservation):
         secs = (
             float(args[args.index("--monitor-seconds") + 1]) if "--monitor-seconds" in args else 0.0
         )
+        if len(self._gang) > 1:
+            self._boot_gang(self._merge(bundle))
+        else:
+            self._boot_one(bundle, erase="--erase-fs" in args)
+        if "--monitor" not in args:
+            return "flashed (sim restarted with the new image)\n"
+        self._watch(secs)
+        return self._log()
+
+    def _boot_one(self, bundle: str, erase: bool) -> None:
         self._image = self._merge(bundle)
         state = os.path.join(self._dir, "flash.state")
-        if "--erase-fs" not in args and self._proc:
+        if not erase and self._proc:
             # the sim dumps its flash: write the bundle's images over it, like an esptool update
             # without an erase
             self._stop()
@@ -676,10 +806,6 @@ class PyriteReservation(Reservation):
                 self._start()
         else:
             self._start()  # --erase-fs: an erased filesystem cold boot (the sim's flash is the file)
-        if "--monitor" not in args:
-            return "flashed (sim restarted with the new image)\n"
-        self._watch(secs)
-        return self._log()
 
     def _hitl_monitor(self, args: list[str], stop=None) -> str:
         secs = float(args[args.index("--seconds") + 1]) if "--seconds" in args else 5.0
@@ -687,7 +813,7 @@ class PyriteReservation(Reservation):
             if not self._image:
                 raise ReserveError("hitl-monitor --reset before any flash: no firmware image")
             # a chip reset: stored credentials, the device cert and the filesystem survive
-            if _rfc2217() and self._proc:
+            if self._in_place() and self._proc:
                 self._reset_chip()
             else:
                 self._start(keep_flash=True)
@@ -804,7 +930,8 @@ class PyriteReservation(Reservation):
         )  # the bridge hands TX to a connected client: drain it
         sock.settimeout(0.2)
         try:
-            sock.sendall(data.replace(b"\xff", b"\xff\xff") if _rfc2217() else data)  # telnet IAC
+            # telnet IAC
+            sock.sendall(data.replace(b"\xff", b"\xff\xff") if self._in_place() else data)
             lease_vt = None
             if pid:
                 with open(pid, "w") as f:
@@ -846,6 +973,7 @@ class PyriteReservation(Reservation):
             **({"HITL_PYRITE_VTIME_FILE": os.path.join(self._dir, "vtime")} if self._clock else {}),
             HITL_PYRITE_RIGSIDE="1",
             HOST_CENTRAL_PORT=str(self._ble_port),
+            HITL_PYRITE_USJ_PORT=str(self._usj_port),
             HITL_BLE_ADAPTER_LOCK=os.path.join(self._dir, "lock", "adapter.lock"),
             HITL_PYRITE_NETMAP=",".join(
                 [f"tcp:{d}={p}" for d, p in self._ports.items()]
@@ -859,6 +987,8 @@ class PyriteReservation(Reservation):
         env = self._rig_env() | {
             "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
         }
+        if len(self._gang) > 1:  # the console bridge and the record relay: this chip, sim time
+            env["PYTHONPATH"] = self._dir
         return ["env", *(f"{k}={v}" for k, v in env.items()), "sh", "-c", 'shift; eval "$*"', "ssh"]
 
     def _python(self, args: list[str], timeout: float | None) -> subprocess.CompletedProcess:

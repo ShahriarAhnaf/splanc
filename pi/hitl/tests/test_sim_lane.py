@@ -7,7 +7,9 @@ real rig's and only calls a difference where both ran.
 """
 
 import asyncio
+import contextlib
 import importlib.util
+import json
 import os
 import re
 import socket
@@ -18,6 +20,7 @@ from pathlib import Path
 
 import dut_console
 import hitl_client
+import mesh_gang
 import provision
 import pytest
 import sim_compare
@@ -324,3 +327,79 @@ def test_a_wait_for_timeout_is_sim_seconds(tmp_path):
             await never
 
     asyncio.run(go())
+
+
+def test_a_gang_is_one_sim_with_a_console_and_a_port_443_per_chip(tmp_path, monkeypatch):
+    # The fake sim keeps its scenario and says one console line per chip, as several machines do.
+    fake = tmp_path / "sim"
+    fake.write_text(
+        f"#!{sys.executable}\nimport shutil, sys, time\n"
+        f"shutil.copy(sys.argv[sys.argv.index('--scenario') + 1], {str(tmp_path / 'seen')!r})\n"
+        "for i in (2, 0, 1):\n"
+        "    print(f'[n{i}] [1.5s] (usj) ' + f'lamp {i}\\n'.encode().hex(' '), flush=True)\n"
+        "print('[n1] [1.6s] (uart0) 41 0a', flush=True)\ntime.sleep(60)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PYRITE_SIM", str(fake))
+    monkeypatch.setenv("HITL_BACKEND", "pyrite")
+    monkeypatch.setattr(mesh_gang, "Reservation", _backend_module().PyriteReservation)
+    with contextlib.ExitStack() as stack:
+        chips = mesh_gang.acquire_gang(stack, [None] * 3)
+        for c in chips:
+            c._merge = lambda bundle: bundle
+        # like the tests: all at once, and the sim boots once with the last chip's image
+        ts = [
+            threading.Thread(target=c.ssh, args=(f"hitl-flash {i}.tar",))
+            for i, c in enumerate(chips)
+        ]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(30)
+        for i, c in enumerate(chips):
+            assert c._wait(c._serial, lambda log: log, 30) == f"lamp {i}"
+        assert len({c._proc.pid for c in chips}) == 1
+        got = json.loads((tmp_path / "seen").read_text())
+        assert [m["flash"][-5:] for m in got["machines"].values()] == ["0.tar", "1.tar", "2.tar"]
+        assert len({m["mac"] for m in got["machines"].values()}) == 3
+        assert len({c._unit for c in chips}) == 3
+        wifi, *uarts = got["media"]
+        for i, (c, fwd, uart) in enumerate(zip(chips, wifi["gateway"]["forward"], uarts)):
+            with c.forward("10.0.2.15", 443) as port:
+                assert fwd == {"machine": f"n{i}", "host": port, "device": 443}
+            assert f"tcp:443={port}" in c._rig_env()["HITL_PYRITE_NETMAP"]
+            assert uart["connect"] == [f"n{i}.usj"]
+            assert uart["bridge"] == "rfc2217:" + c._rig_env()["HITL_PYRITE_USJ_PORT"]
+        with pytest.raises(NotImplementedError, match="flashed once"):
+            chips[1].ssh("hitl-flash again.tar")
+        dirs, proc = [c.tmp for c in chips], chips[0]._proc
+    assert proc.wait(10) and not any(os.path.exists(d) for d in dirs)
+
+
+def test_the_console_bridge_runs_on_the_serial_shim(tmp_path):
+    shims = _repo_file("pi/hitl/sim/shims/python/serial/__init__.py").parents[1]
+    bridge = _repo_file("pi/hitl/harness/mesh_serial_bridge.py")
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+        srv.settimeout(30)
+        env = os.environ | {
+            "PYTHONPATH": str(shims),
+            "HITL_PYRITE_USJ_PORT": str(srv.getsockname()[1]),
+        }
+        p = subprocess.Popen(
+            [sys.executable, "-u", str(bridge), "--abs"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        conn, _ = srv.accept()
+        with conn:
+            conn.settimeout(30)
+            assert p.stdout.readline() == "0 #bridge up\n"
+            conn.sendall(b"[mesh] ok\r\nhalf")
+            assert re.fullmatch(r"\d+ \[mesh\] ok\n", p.stdout.readline())
+            p.stdin.write("MESH INFO\n")
+            p.stdin.flush()
+            assert conn.recv(64) == b"\nMESH INFO\n"
+            p.stdin.close()
+            assert p.wait(10) == 0

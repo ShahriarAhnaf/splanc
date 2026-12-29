@@ -64,6 +64,29 @@ rustc --edition 2021 -O fx_compiler/bin/compile_main.rs --extern ledmapper_fx_co
 
 `shims/python/runfiles` stands in for rules_python's runfiles (so `--bundle` is always explicit).
 
+## Several chips (the mesh tests)
+
+`mesh_gang.acquire_gang` gives a mesh test 2 or 3 chips in **one** sim, on one Wi-Fi channel and the
+same simulated AP (`sim` 0.12.0 or later). Each reservation of the gang is one chip, with its own MAC,
+console and port 443; the test does not change. `mesh_admin_tool` comes from
+`bazel build //firmware/mesh:mesh_admin_tool`, the image from
+`//firmware/player_app:esp32c6_netstack_meshdev_flashbundle`.
+
+```sh
+python hitl_mesh_join_admin.py --bundle $MESHDEV.tar --tool $ADMIN_TOOL --fxb meshTint.fxb --out out/join
+# one window of T3 pings each way: too few for its latency gate to judge, which needs real boards
+python hitl_mesh_invite.py --t3-pings 100 --bundle $MESHDEV.tar --tool $ADMIN_TOOL --fxb meshTint.fxb --storm meshStorm.fxb --out out/invite
+python hitl_mesh_gateway.py --skip-ble --bundle $MESHDEV.tar --tool $ADMIN_TOOL --fxb meshTint.fxb --fxb-b meshHue.fxb --out out/gateway
+```
+
+- The chips boot together, once the test has flashed all of them (the tests flash in parallel).
+  Flashing one of them again raises `NotImplementedError`.
+- `hitl-monitor --reset` always resets the one chip in place.
+- `mesh_invite` needs a `sim` newer than 0.12.0: that one holds back a console line longer than 64
+  bytes until more input comes, so the `foreign` and `held` phases time out on `MESH FORGE INV+`.
+- No Bluetooth and no LED decoders. With only Wi-Fi between the chips, `sim` advances each by 67 us
+  at a time; a Bluetooth medium in the scenario makes that 10 us, and the run slower.
+
 ## Differences from the rig, on purpose
 
 - **hitl-flash restarts the sim** with the merged image instead of running esptool over RFC 2217. A
@@ -116,7 +139,7 @@ delete its mark.
 ## Not served (raises NotImplementedError, or fails with the reason)
 
 - AP station stats (`wifi_stations`), analyzer channel maps and the second analyzer channel
-  (`--two-channel`), a second DUT in one reservation. Analyzer ops other than `capture` get a 400,
+  (`--two-channel`), more than 3 chips. Analyzer ops other than `capture` get a 400,
   and the test grades without the analyzer (`wifi_cadence`: from the firmware's `[ft]` lines).
 - Rig shell commands other than the ones above (iperf, tc, mount, `lan_relay.py`, the mesh RF
   controller).

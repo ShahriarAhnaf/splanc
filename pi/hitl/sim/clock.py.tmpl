@@ -1,0 +1,15 @@
+# HITL_PYRITE_VTIME=1 with several chips: carries the sim's clock to the test code, as phone.py does
+# for one chip (shims/python/vtime.py). On no pin and no medium, so it does not slow the scenario.
+import mmap
+
+with open("$vtime", "r+b") as f:
+    _vtime = memoryview(mmap.mmap(f.fileno(), 24)).cast("Q")
+
+
+class Slave:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        ctx.schedule_periodic(1000)
+
+    def on_timer(self):
+        _vtime[1] = int(self.ctx.now_us)
